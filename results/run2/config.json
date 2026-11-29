@@ -1,0 +1,12 @@
+{
+  "games": 300,
+  "workers": 4,
+  "fast_nodes": 60000,
+  "verify_nodes": 3000000,
+  "deep_nodes": 3000000,
+  "horizon": 20,
+  "threshold": 0.2,
+  "max_plies": 240,
+  "seed": 2,
+  "out": "results/run2"
+}
