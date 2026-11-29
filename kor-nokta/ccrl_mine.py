@@ -1,114 +1,161 @@
 """CCRL yorumlu PGN'lerinden kör nokta madenciliği (aşama A'nın bedava hâli).
 
-CCRL oyunları uzun sürede (40/15) ve her hamlede motorun kendi değerlendirmesiyle
-({+0.34/24 11s} = hamleyi yapan tarafın açısından +0.34, derinlik 24) kaydedilir.
-Kendi hızlı oyunlarımızı oynamak yerine bu değerlendirmeleri kullanırız.
+CCRL oyunları uzun sürede (40/15) oynanır ve her hamlede motorun kendi
+değerlendirmesi yorum olarak kaydedilir: {(Nc6) -0.21/42 61s}
+= hamleyi yapan taraf açısından -0.21 piyon, derinlik 42.
 
-İki tür sinyal:
-  1) SAPMA: hedef motorun değerlendirmesi birkaç hamle sonra ciddi değişti.
-  2) ANLAŞMAZLIK: hedef motorla rakip motor aynı anda farklı düşünüyordu ve oyunun
-     sonucu rakibi haklı çıkardı. ("Rakip motor neyi anlamış da Stockfish anlamamış?")
+Neden sadece "abartma"?
+  Stockfish'in kazandığı bir oyunda değerlendirmesinin sonradan yükselmesi çoğu zaman
+  RAKİBİN hatasıdır, Stockfish'in kör noktası değil. Ama Stockfish kendi pozisyonunu
+  gerçekte olduğundan İYİ sanmışsa (ör. +1.5 der, oyun berabere biter) bunu rakibin
+  hatası açıklayamaz: rakibin hatası sonucu Stockfish lehine değiştirirdi.
+  Bu yüzden şu koşulu arıyoruz:
+      Stockfish'in kendi beklenen skoru - oyunun Stockfish için gerçek sonucu >= eşik
 
-Çıktı, scanner.py'nin aşama B'sine (derin doğrulama) verilebilecek aday listesidir.
+Kalan adaylar scanner.verify_position() ile güncel Stockfish'e karşı doğrulanır.
+
+Kullanım (arşivi diske açmadan, akış hâlinde):
+    7z x -so CCRL-4040-commented.pgn.7z | python ccrl_mine.py - --out adaylar.jsonl
 """
 import argparse
+import io
 import json
-import math
 import re
 import sys
+import time
 
 import chess
+import chess.engine
 import chess.pgn
 
 EVAL_RE = re.compile(r"([+-]?)(M?)(\d+(?:\.\d+)?)/(\d+)")
 
 
 def parse_eval(comment: str):
-    """'(Nc6) -0.21/42 61s' -> (cp, derinlik) hamleyi yapan taraf açısından."""
-    m = EVAL_RE.search(comment)
+    """'(Nc6) -0.21/42 61s' -> (PovScore benzeri skor, derinlik); hamleyi yapan açısından."""
+    m = EVAL_RE.search(comment or "")
     if not m:
         return None
     sign, mate, num, depth = m.groups()
     depth = int(depth)
     if depth <= 1:  # kitap hamlesi
         return None
+    neg = sign == "-"
     if mate:
-        cp = 10_000 - int(float(num))
-    else:
-        cp = round(float(num) * 100)
-    return (-cp if sign == "-" else cp), depth
+        n = int(float(num))
+        return chess.engine.Mate(-n if neg else n), depth
+    cp = round(float(num) * 100)
+    return chess.engine.Cp(-cp if neg else cp), depth
 
 
-def exp_score(cp_white: float) -> float:
-    """Kaba cp -> beklenen skor dönüşümü (beyaz açısından)."""
-    return 1 / (1 + math.exp(-cp_white / 120))
+def expected(score, ply):
+    return score.wdl(model="sf", ply=ply).expectation()
 
 
-def mine(path, target, horizon, threshold, disagree):
+def score_str(score):
+    m = score.mate()
+    return f"M{m}" if m is not None else f"{score.score() / 100:+.2f}"
+
+
+def mine_game(game, target_re, thr, min_ply):
+    h = game.headers
+    white, black = h.get("White", ""), h.get("Black", "")
+    tw, tb = bool(target_re.search(white)), bool(target_re.search(black))
+    if tw == tb:  # hedef yok ya da iki taraf da hedef
+        return []
+    res = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}.get(h.get("Result"))
+    if res is None:
+        return []
+    R = res if tw else 1 - res  # hedefin gerçek skoru
+    board = game.board()
+    rows = []
+    for node in game.mainline():
+        ev = parse_eval(node.comment)
+        mover_is_target = (board.turn == chess.WHITE) == tw
+        if ev is not None and board.ply() >= min_ply:
+            sc, depth = ev
+            rows.append((board.ply(), board.fen(), mover_is_target, sc, depth))
+        board.push(node.move)
+
     out = []
-    with open(path, errors="replace") as f:
-        while True:
-            game = chess.pgn.read_game(f)
-            if game is None:
-                break
-            h = game.headers
-            if target not in h.get("White", "") + h.get("Black", ""):
-                continue
-            target_white = target in h.get("White", "")
-            res = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}.get(h.get("Result"))
-            if res is None:
-                continue
-            board = game.board()
-            rows = []  # her yarım hamle: fen (hamleden önce), kim, E (beyaz açısından)
-            for node in game.mainline():
-                mover_white = board.turn == chess.WHITE
-                ev = parse_eval(node.comment or "")
-                if ev is not None:
-                    cp, depth = ev
-                    cpw = cp if mover_white else -cp
-                    rows.append({"fen": board.fen(), "ply": board.ply(), "by_target": mover_white == target_white,
-                                 "E": exp_score(cpw), "cp": cpw, "depth": depth})
-                board.push(node.move)
-
-            tgt = [r for r in rows if r["by_target"]]
-            opp = {r["ply"]: r for r in rows if not r["by_target"]}
-            last_pick = -999
-            for i, r in enumerate(tgt):
-                # gelecek: hedef motorun ~horizon yarım hamle sonraki kanaati, yoksa sonuç
-                fut = next((x for x in tgt[i + 1:] if x["ply"] >= r["ply"] + horizon), None)
-                future = fut["E"] if fut else res
-                o = opp.get(r["ply"] + 1) or opp.get(r["ply"] - 1)
-                kind = None
-                if abs(future - r["E"]) >= threshold and abs(res - r["E"]) >= threshold:
-                    kind = "sapma"
-                if o is not None and abs(o["E"] - r["E"]) >= disagree and abs(res - o["E"]) < abs(res - r["E"]) - 0.2:
-                    kind = "anlasmazlik"
-                if kind and r["ply"] - last_pick > horizon:
-                    last_pick = r["ply"]
-                    out.append({
-                        "white": h["White"], "black": h["Black"], "result": h["Result"], "date": h.get("Date"),
-                        "ply": r["ply"], "fen": r["fen"], "kind": kind,
-                        "E_target": round(r["E"], 3), "cp_target": r["cp"], "depth": r["depth"],
-                        "E_opp": round(o["E"], 3) if o else None, "cp_opp": o["cp"] if o else None,
-                        "E_future": round(future, 3), "result_value": res,
-                    })
+    for i, (ply, fen, is_t, sc, depth) in enumerate(rows):
+        if not is_t:
+            continue
+        S = expected(sc, ply)
+        if S - R >= thr:
+            # rakibin aynı andaki kanaati (bir sonraki yarım hamle, hedef açısından)
+            opp = next(((p, s) for p, _, t, s, _ in rows[i + 1:i + 2] if not t), None)
+            S_opp = 1 - expected(opp[1], opp[0]) if opp else None
+            out.append({
+                "target": white if tw else black, "opponent": black if tw else white,
+                "target_white": tw, "result": h.get("Result"), "R_target": R,
+                "date": h.get("Date"), "event": h.get("Event"),
+                "ply": ply, "fen": fen, "eval": score_str(sc), "depth": depth,
+                "S_target": round(S, 3), "S_opp_view": round(S_opp, 3) if S_opp is not None else None,
+                "opp_eval": score_str(opp[1]) if opp else None,
+                "plies_total": len(rows) and rows[-1][0],
+            })
+            break  # oyun başına ilk yanılma anı yeter
     return out
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pgn")
-    ap.add_argument("--target", default="Stockfish")
-    ap.add_argument("--horizon", type=int, default=20)
-    ap.add_argument("--threshold", type=float, default=0.25)
-    ap.add_argument("--disagree", type=float, default=0.25)
+    ap.add_argument("pgn", help="PGN dosyası ya da - (stdin)")
+    ap.add_argument("--target", default=r"^Stockfish", help="hedef motor adı (regex)")
+    ap.add_argument("--threshold", type=float, default=0.3)
+    ap.add_argument("--min-ply", type=int, default=16)
     ap.add_argument("--out", default="-")
     a = ap.parse_args()
-    rows = mine(a.pgn, a.target, a.horizon, a.threshold, a.disagree)
-    f = sys.stdout if a.out == "-" else open(a.out, "w")
-    for r in rows:
-        f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    print(f"{len(rows)} aday", file=sys.stderr)
+    target_re = re.compile(a.target)
+    src = io.TextIOWrapper(sys.stdin.buffer, errors="replace") if a.pgn == "-" else open(a.pgn, errors="replace")
+    out = sys.stdout if a.out == "-" else open(a.out, "w")
+    t0, n_all, n_target, n_cand = time.time(), 0, 0, 0
+    while True:
+        # Önce sadece başlıkları oku; hedef yoksa hamleleri ayrıştırmadan atla (çok daha hızlı)
+        pos_game = chess.pgn.read_game(src, Visitor=_HeaderGate.factory(target_re))
+        if pos_game is None:  # dosya sonu
+            break
+        n_all += 1
+        if pos_game is _SKIP:
+            continue
+        n_target += 1
+        for r in mine_game(pos_game, target_re, a.threshold, a.min_ply):
+            n_cand += 1
+            out.write(json.dumps(r, ensure_ascii=False) + "\n")
+        if n_all % 100_000 == 0:
+            out.flush()
+            print(f"{n_all:,} oyun, {n_target:,} hedef oyun, {n_cand:,} aday, {time.time()-t0:.0f}s",
+                  file=sys.stderr, flush=True)
+    out.flush()
+    print(f"Bitti: {n_all:,} oyun, {n_target:,} hedef oyun, {n_cand:,} aday, {time.time()-t0:.0f}s",
+          file=sys.stderr)
+
+
+_SKIP = object()
+
+
+class _HeaderGate(chess.pgn.GameBuilder):
+    """Başlıklarda hedef motor yoksa oyunun hamlelerini ayrıştırmadan atlar."""
+
+    @classmethod
+    def factory(cls, target_re):
+        def make():
+            v = cls()
+            v.target_re = target_re
+            v.skip = False
+            return v
+        return make
+
+    def end_headers(self):
+        h = self.game.headers
+        if not (self.target_re.search(h.get("White", "")) or self.target_re.search(h.get("Black", ""))):
+            self.skip = True
+            return chess.pgn.SKIP
+        return None
+
+    def result(self):
+        return _SKIP if self.skip else self.game
 
 
 if __name__ == "__main__":
